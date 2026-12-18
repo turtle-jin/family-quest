@@ -479,6 +479,7 @@ async function handleParentSignIn(event) {
       return;
     }
 
+    startIdleTimer(data.user.id);
     subscribeToFamilyRealtime();
     const parent = appData.parents[0];
     showToast(`Welcome back, ${parent ? parent.name : 'Parent'}!`);
@@ -531,6 +532,7 @@ async function handleParentSignUp(event) {
       errEl.classList.remove('hidden');
       return;
     }
+    startIdleTimer(session.userId);
     subscribeToFamilyRealtime();
     event.target.reset();
     showToast('Parent account created! Add a kid profile to get started.');
@@ -567,6 +569,7 @@ async function handleKidSignIn(event) {
       return;
     }
 
+    startIdleTimer(data.user.id);
     subscribeToFamilyRealtime();
     const kid = appData.kids.find((k) => k.id === session.userId);
     showToast(`Welcome to Kid Zone, ${kid ? kid.name : username}!`);
@@ -576,7 +579,74 @@ async function handleKidSignIn(event) {
   }
 }
 
-async function logout() {
+const IDLE_LIMIT = 15 * 60 * 1000;
+const ACTIVITY_KEY = 'familyQuest.lastActivity';
+let idleTimer;
+let trackedUser;
+let lastActivity;
+
+function readActivity() {
+  try {
+    return JSON.parse(localStorage.getItem(ACTIVITY_KEY));
+  } catch {
+    return null;
+  }
+}
+
+function recordActivity(now) {
+  lastActivity = now;
+  try {
+    localStorage.setItem(ACTIVITY_KEY, JSON.stringify({ userId: trackedUser, time: now }));
+  } catch {
+    // The in-memory timer still works when browser storage is unavailable.
+  }
+}
+
+function startIdleTimer(userId, restoring = false) {
+  trackedUser = userId;
+  const saved = restoring && readActivity();
+  if (saved && saved.userId === userId && Number.isFinite(saved.time)) {
+    lastActivity = saved.time;
+  } else {
+    recordActivity(Date.now());
+  }
+  return checkIdleTime();
+}
+
+function checkIdleTime(event, activity = false) {
+  if (!trackedUser) return false;
+  const now = Date.now();
+  const saved = readActivity();
+  if (saved && saved.userId !== trackedUser) {
+    // Another tab switched accounts. Clear this view without signing out the new user.
+    logout('switched');
+    return false;
+  }
+  if (saved && Number.isFinite(saved.time)) lastActivity = Math.max(lastActivity, saved.time);
+  const remaining = IDLE_LIMIT - (now - lastActivity);
+  if (remaining <= 0) {
+    event?.stopImmediatePropagation();
+    if (event?.cancelable) event.preventDefault();
+    logout('idle');
+    return false;
+  }
+  if (activity) recordActivity(now);
+  clearTimeout(idleTimer);
+  idleTimer = setTimeout(checkIdleTime, activity ? IDLE_LIMIT : remaining);
+  return true;
+}
+
+function handleActivity(event) {
+  if (!trackedUser || !event.isTrusted) return;
+  const now = Date.now();
+  if (event.type === 'pointermove' && now - lastActivity < 250) return;
+  // Check before extending the deadline in case the browser suspended timers.
+  checkIdleTime(event, true);
+}
+
+async function logout(reason) {
+  clearTimeout(idleTimer);
+  trackedUser = null;
   ++refreshVersion;
   foregroundSync = refreshQueued = false;
   clearTimeout(refreshTimer);
@@ -586,7 +656,6 @@ async function logout() {
     sb.removeChannel(realtimeChannel);
     realtimeChannel = null;
   }
-  await sb.auth.signOut();
   closeModal();
   closeLightbox();
   document.getElementById('lightbox-img').removeAttribute('src');
@@ -595,7 +664,10 @@ async function logout() {
   document.querySelectorAll('input[type="password"]').forEach(input => { input.value = ''; });
   appData = createEmptyData();
   renderApp();
-  showToast('Signed out.');
+  showToast(reason === 'idle' ? 'Signed out after 15 minutes of inactivity.' : 'Signed out.');
+  if (reason === 'switched') return;
+  const { error } = await sb.auth.signOut(reason === 'idle' ? { scope: 'local' } : undefined);
+  if (error) console.warn('Sign-out failed:', error);
 }
 
 // =========================================================================
@@ -2474,6 +2546,15 @@ function escapeHtml(str) {
 }
 
 window.onload = async function () {
+  for (const event of ['pointerdown', 'pointermove', 'keydown', 'wheel', 'touchstart', 'click', 'input']) {
+    window.addEventListener(event, handleActivity, true);
+  }
+  document.addEventListener('visibilitychange', checkIdleTime);
+  window.addEventListener('pageshow', checkIdleTime);
+  window.addEventListener('focus', checkIdleTime);
+  window.addEventListener('storage', event => {
+    if (event.key === ACTIVITY_KEY) checkIdleTime();
+  });
   document.addEventListener('visibilitychange', scheduleFamilyRefresh);
   for (const event of ['pageshow', 'focus', 'online']) {
     window.addEventListener(event, scheduleFamilyRefresh);
@@ -2481,9 +2562,10 @@ window.onload = async function () {
   setInterval(scheduleFamilyRefresh, 45000);
   const { data: { session: activeSession } } = await sb.auth.getSession();
   if (activeSession && activeSession.user) {
+    if (!startIdleTimer(activeSession.user.id, true)) return;
     if (await syncFamilyState(activeSession.user) === false) {
       showToast('Unable to load your family. Please sign in again.');
-    } else {
+    } else if (checkIdleTime()) {
       subscribeToFamilyRealtime();
     }
   }
